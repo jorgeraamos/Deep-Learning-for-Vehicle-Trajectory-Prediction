@@ -1,8 +1,6 @@
-# Data files (too large for GitHub)
-data/raw/
-data/processed/
+# Large data files (exceed GitHub's 100MB limit)
 *.zip
-*.csv
+data/raw/*_tracks.csv
 
 # Python
 __pycache__/
