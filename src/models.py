@@ -105,54 +105,61 @@ class NeighborHistoryEncoder(nn.Module):
 
 class ConcatInteractionGRU(TargetOnlyGRU):
     """
-    Model C1: Codifica cada vecino con un MLP compartido y concatena los embeddings
-    ordenados por distancia al vehículo objetivo.
+    Model C1: Extends Model B by encoding each neighbour vehicle's history with a shared MLP 
+    and concatenating the resultin embedding, ordered by distance to the target vehicle.
     """
 
     def __init__(
         self,
-        input_dim: int = 4,
-        obs_len: int = 10,
-        hidden_dim: int = 64,
-        neigh_emb_dim: int = 32,
-        max_neighbors: int = 6,
-        pred_len: int = 15,
-        dropout: float = 0.1,
+        input_dim: int = 4, # Dim of the state variables (x,y,vx,vy)
+        obs_len: int = 10, # Number of observed steps (10 steps (2s))
+        hidden_dim: int = 64, # Dim of the hidden layer
+        neigh_emb_dim: int = 32, # Dim of the neighbour embedding
+        max_neighbors: int = 6, # Number of maximum neighbours
+        pred_len: int = 15, # Number of steps to predict (15 steps (3s))
+        dropout: float = 0.1, # Regularization
     ):
         super().__init__(input_dim=input_dim, hidden_dim=hidden_dim, pred_len=pred_len, dropout=dropout)
         self.max_neighbors = max_neighbors
+        # Initialize the neighbor encoder
         self.neigh_encoder = NeighborHistoryEncoder(input_dim, obs_len, neigh_emb_dim)
+        # Fusion layer that mix the information of the target vehicle with its neighbours
         self.fusion = nn.Sequential(
             nn.Linear(hidden_dim + max_neighbors * neigh_emb_dim, hidden_dim),
             nn.ReLU(),
         )
 
     def forward(self, target_hist, neighbors_hist, neighbor_mask):
-        # neighbors_hist: (B, K, T, 4), neighbor_mask: (B, K)
+        # We obtain the h vector from the encoder as in model B
         _, h_n = self.encoder(target_hist)
         h_target = h_n.squeeze(0)  # (B, hidden_dim)
 
+        # neighbors_hist: (B, K, T, 4), neighbor_mask: (B, K)
         K = neighbors_hist.size(1)
-        if K == 0:
+        if K == 0:  # Case with no neighbours, it creates a tensor of zeros
             social_vec = torch.zeros(
                 h_target.size(0),
                 self.max_neighbors * self.neigh_encoder.net[-2].out_features,
                 device=h_target.device,
             )
-        else:
-            n_emb = self.neigh_encoder(neighbors_hist)  # (B, K, neigh_emb_dim)
-            n_emb = n_emb * neighbor_mask.unsqueeze(-1).float()  # anular padding
+        else:  # Case with neighbours
+            # Encode each neighbour
+            n_emb = self.neigh_encoder(neighbors_hist)  # (B, K, neigh_emb_dim (32))
+            n_emb = n_emb * neighbor_mask.unsqueeze(-1).float()  # drop those places where there are no neighbours
 
-            # Si K < max_neighbors (ablación K=1 o K=3), rellenar con ceros hasta max_neighbors
+            # If K < max_neighbors, it fills with zeros until get max_neighbors
             if K < self.max_neighbors:
                 pad = torch.zeros(
                     n_emb.size(0), self.max_neighbors - K, n_emb.size(2), device=n_emb.device
                 )
                 n_emb = torch.cat([n_emb, pad], dim=1)
-
+            # Allocates the max_neighbors 32-vectors in one unique flatten vector
             social_vec = n_emb.reshape(h_target.size(0), -1)
 
+        # Fusion the target vechicle vector witht the neighbors vector: (B,64) + (B,192) = (B,256)
+        # The linear layer + RELU encodes that information in a (B,64) vector
         fused = self.fusion(torch.cat([h_target, social_vec], dim=-1))
+        # Finally the decoder generates the 15 predicted future steps
         return self.decode(fused)
 
 
@@ -160,44 +167,55 @@ class PoolingInteractionGRU(TargetOnlyGRU):
     """
     Model C2: Codifica cada vecino con el mismo MLP compartido y agrega sus embeddings
     mediante pooling simétrico ponderado por inversa de distancia (invariante a permutaciones).
+    Model C2:  Uses the same neighbor encoder as C1, but aggregates the embeddings through distance-weighted 
+    symmetric pooling, ensuring permutation invariance.
     """
 
     def __init__(
         self,
-        input_dim: int = 4,
-        obs_len: int = 10,
-        hidden_dim: int = 64,
-        neigh_emb_dim: int = 32,
-        pred_len: int = 15,
-        dropout: float = 0.1,
+        input_dim: int = 4, # Dim of the state variables (x,y,vx,vy)
+        obs_len: int = 10, # Number of observed steps (10 steps (2s))
+        hidden_dim: int = 64, # Dim of the hidden layer
+        neigh_emb_dim: int = 32, # Dim of the neighbour embedding
+        pred_len: int = 15, # Number of steps to predict (15 steps (3s))
+        dropout: float = 0.1, # Regularization
     ):
         super().__init__(input_dim=input_dim, hidden_dim=hidden_dim, pred_len=pred_len, dropout=dropout)
+        # Initialize the neighbor encoder
         self.neigh_encoder = NeighborHistoryEncoder(input_dim, obs_len, neigh_emb_dim)
+        # Fusion layer that mix the information of the target vehicle with its neighbours
         self.fusion = nn.Sequential(
             nn.Linear(hidden_dim + neigh_emb_dim, hidden_dim),
             nn.ReLU(),
         )
 
     def forward(self, target_hist, neighbors_hist, neighbor_mask):
+        # We obtain the h vector from the encoder as in model B and C1
         _, h_n = self.encoder(target_hist)
         h_target = h_n.squeeze(0)  # (B, hidden_dim)
 
         K = neighbors_hist.size(1)
-        if K == 0:
+        if K == 0: # Case in where the number of neighbors are 0, it creates a tensor of zeros
             pooled = torch.zeros(
                 h_target.size(0), self.neigh_encoder.net[-2].out_features, device=h_target.device
             )
-        else:
-            n_emb = self.neigh_encoder(neighbors_hist)  # (B, K, neigh_emb_dim)
+        else: # If there are neighbors:
+            # Encode the neighbors observed history
+            n_emb = self.neigh_encoder(neighbors_hist)  # (B, K, neigh_emb_dim (32))
 
-            # Distancia euclídea en el instante t (último paso observado): (B, K)
+            # Gets the last observed instant from neighbors_hist and the two first columns (x,y) and with that
+            # it calculates the euclidean distance between the target vehicle and each neighbor in the instant t.
             dist_t = torch.norm(neighbors_hist[:, :, -1, :2], dim=-1)
             # Peso suave inversamente proporcional a la distancia: 1 / (1 + d/10)
+            # Turns the distance into a weight between 0 and 1 which represents how near is from the target vehicle
             weights = 1.0 / (1.0 + dist_t / 10.0)
-            weights = weights * neighbor_mask.float()  # 0 para vecinos inválidos / padding
+            weights = weights * neighbor_mask.float()  # 0 for those empty spots
 
             # Suma ponderada simétrica (invariante al orden de los vecinos)
+            # Multiplies each 32-vector for its corresponding weight and sums the K vectors obteining 
+            # a final 32-vector
             pooled = torch.sum(n_emb * weights.unsqueeze(-1), dim=1)  # (B, neigh_emb_dim)
-
+        # Fusion the target vehicle with the pooled result
         fused = self.fusion(torch.cat([h_target, pooled], dim=-1))
+        # The decoder obtains the 15 predicted future steps
         return self.decode(fused)
