@@ -3,54 +3,76 @@ import torch.nn as nn
 
 
 class ConstantVelocityBaseline(nn.Module):
-    """Model A: Extrapolación cinemática lineal p(t + k*dt) = p(t) + v(t) * (k*dt)."""
+    """
+    Model A: Kinematic baseline extrapolating future positions linearly from 
+    the last oserved velocity p(t + k*dt) = p(t) + v(t) * (k*dt).
+    This model assumes that the vehicle will mantain the same velocity as the last one observed.
+    """
 
     def __init__(self, pred_len: int = 15, dt: float = 0.2):
         super().__init__()
-        self.pred_len = pred_len
-        taus = torch.arange(1, pred_len + 1, dtype=torch.float32) * dt
+        self.pred_len = pred_len # length of the prediction vector
+        # Tensor with the seconds passed from the moment t: [0.2, 0.4, 0.6, ..., 3.0]
+        taus = torch.arange(1, pred_len + 1, dtype=torch.float32) * dt  
+        # We save it as a fixed tensor, as it's not going to be trained
         self.register_buffer("taus", taus.view(1, pred_len, 1))
 
     def forward(self, target_hist, neighbors_hist=None, neighbor_mask=None):
-        # target_hist: (B, T, 4) -> [x_rel, y_rel, vx, vy]; último paso tiene p(t)=0, v(t)=target_hist[:, -1, 2:4]
-        v_t = target_hist[:, -1, 2:4].unsqueeze(1)  # (B, 1, 2)
+        v_t = target_hist[:, -1, 2:4].unsqueeze(1)  # We add one dimension, (B,2) -> (B, 1, 2)
         return v_t * self.taus  # (B, H, 2)
 
 
 class TargetOnlyGRU(nn.Module):
-    """Model B: Encoder-Decoder GRU que procesa únicamente el historial del vehículo objetivo."""
+    """
+    Model B: Encoder-Decoder GRU processing only the target vehicle's historical states to predict future planar displacements.
+    """
 
     def __init__(self, input_dim: int = 4, hidden_dim: int = 64, pred_len: int = 15, dropout: float = 0.1):
         super().__init__()
         self.pred_len = pred_len
-        self.hidden_dim = hidden_dim
+        self.hidden_dim = hidden_dim # hidden neurons, by default 64, this number can be changed
+        # Encoder:
+        # The idea is that the network receives each previous step (xi, yi, vxi, vyi) in order, and each
+        # input passes through the 64 neurons, which produce a 64 vector that is updated each time with the
+        # observed steps (10 times within the 2s), compressing the observed trajectory into a final context summary h_n.
+        # Decoder:
+        # The decoder recives the 64-size vector produced from the encoder, and has to unfold the predicted future step by step (15 steps)
+        # For doing this it uses a small linear network (64->32->2) that predicts from h_n the next step Δp1. From this,
+        # it predicts the nexts steps using h_n and the previous predicted step Δp_i-1.
+        # Finally each new predicted step is: p1 = Δp1, p2 = Δp1 + Δp2, p3 = Δp1 + Δp2 + Δp3... so the new predicted
+        # positions are build from the initial point (0,0)
 
         self.encoder = nn.GRU(input_dim, hidden_dim, batch_first=True)
         self.decoder_cell = nn.GRUCell(2, hidden_dim)
-        self.out_proj = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim // 2, 2),
+        self.out_proj = nn.Sequential(  # small linear network in the decoder
+            nn.Linear(hidden_dim, hidden_dim // 2),  # 64 --> 32
+            nn.ReLU(),  # Non-linearity
+            nn.Dropout(dropout),  # Regularization
+            nn.Linear(hidden_dim // 2, 2),  # 32 --> 2
         )
 
     def decode(self, h: torch.Tensor) -> torch.Tensor:
-        # h: (B, hidden_dim)
+        # Input vector h: (B, hidden_dim)
         batch_size = h.size(0)
+        # Initial displacement from (0,0) for the first step
         dec_in = torch.zeros(batch_size, 2, device=h.device, dtype=h.dtype)
         deltas = []
 
         for _ in range(self.pred_len):
             h = self.decoder_cell(dec_in, h)
-            step_delta = self.out_proj(h)  # desplazamiento incremental (dx, dy)
+            step_delta = self.out_proj(h)  # incermental displacement (dx, dy)
             deltas.append(step_delta)
-            dec_in = step_delta
+            dec_in = step_delta # we save the incremental step for predicting the next one from its position
 
         deltas = torch.stack(deltas, dim=1)  # (B, H, 2)
-        return torch.cumsum(deltas, dim=1)   # posiciones acumuladas desde (0, 0)
+        return torch.cumsum(deltas, dim=1)   # positions accumulated from (0,0)
 
     def forward(self, target_hist, neighbors_hist=None, neighbor_mask=None):
+        # The encoder processes the 10 observed previous steps_
+        # The first _ is because we don't need the intermediate outputs of each step
         _, h_n = self.encoder(target_hist)  # h_n: (1, B, hidden_dim)
+        # We decode the vector h_n (with squeeze to eliminate the first dimension 1) and 
+        # obtain the output of the network
         return self.decode(h_n.squeeze(0))
 
 
