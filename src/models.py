@@ -77,7 +77,9 @@ class TargetOnlyGRU(nn.Module):
 
 
 class NeighborHistoryEncoder(nn.Module):
-    """Codificador compartido para el historial temporal de cada vecino."""
+    """ 
+    Shared encoder for the neighbours vehicles, used for the model C1 and C2
+    """
 
     def __init__(self, input_dim: int = 4, obs_len: int = 10, neigh_emb_dim: int = 32):
         super().__init__()
@@ -89,9 +91,15 @@ class NeighborHistoryEncoder(nn.Module):
         )
 
     def forward(self, neighbors_hist: torch.Tensor) -> torch.Tensor:
+        # It recieves the observed trayectories of the K nearest neighbours 
+        # B (batch size), K (number of neighbours), T(past steps (10 in 2s), F (state variables (x,y,vx,vy)))
         # neighbors_hist: (B, K, T, 4) -> (B, K, neigh_emb_dim)
         B, K, T, F = neighbors_hist.shape
+        # We put in a same structure the steps of each neighbour
         flat = neighbors_hist.reshape(B, K, T * F)
+        # Proyection to a shared MLP with the structure 40-->64-->32.
+        # The vector of each neighbour are processed in parallel to the same MLP, producing a 32 vector output 
+        # for each neighbour.
         return self.net(flat)
 
 
